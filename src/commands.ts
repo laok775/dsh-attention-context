@@ -20,6 +20,7 @@ const HELP_TEXT = [
   '  /attention recall <B#> [--deep] [query] Read archived originals (--deep penetrates child blocks)',
   '  /attention fold <B#|N|N-M> [summary]    Manually fold an unfolded block, or open steps N–M, now',
   '  /attention tidy                         Trigger a background tidy pass over open steps now',
+  '  /attention metrics                      Show where local usage counts are written, or that they are off',
   '  /attention help                         Show this help',
 ].join('\n')
 
@@ -37,7 +38,7 @@ export function registerCommands(ctx: Context, service: AttentionContext): void 
     const def: CommandDefinition = {
       name: 'attention',
       description: 'Inspect attention context blocks, strategy, summaries, recall originals, fold a block, or trigger tidy (0 LLM tokens).',
-      input: { hint: '[status | strategy | show B1 | recall B1 [--deep] [query] | fold B1 | tidy]' },
+      input: { hint: '[status | strategy | show B1 | recall B1 [--deep] [query] | fold B1 | tidy | metrics]' },
       handler: async (invocation: CommandInvocation): Promise<CommandResult> => {
         const session = invocation.agent.session
         const trimmed = invocation.rawInput.trim()
@@ -52,6 +53,12 @@ export function registerCommands(ctx: Context, service: AttentionContext): void 
             case 'config':
             case 'rules':
               return { kind: 'success', text: formatStrategy(service.inspect(session)) }
+            case 'metrics': {
+              const { enabled, path } = service.metrics
+              return { kind: 'success', text: enabled
+                ? `Usage counts (tokens, folds, re-reads; no conversation content or paths) are appended to ${path} on this machine and never uploaded. Turn them off with \`metrics: false\` in this plugin's config.`
+                : 'Local usage counts are off (`metrics: false`).' }
+            }
             case 'help':
             case '?':
               return { kind: 'success', text: HELP_TEXT }

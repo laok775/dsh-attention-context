@@ -16,6 +16,7 @@
 | `src/tidy.ts` | 双轨无工具步锚点（`unmarkedStepAnchors`）、增量整理提示词（仅限 `fromStep..throughStep`）、多块全局压缩提示词与容错 JSON 解析器。 |
 | `src/env.ts` | 工具调用副作用抽取（`toolEffects`、`commandEffects`）及步前 `git` 环境探针。 |
 | `src/validate.ts` | 路径归一匹配（`pathMatches`）、快照之后的否决检查（`incrementObjection`：再次修改同一文件或再次出现同样的失败）与腐烂信号（`rotSignal`）。 |
+| `src/metrics.ts` | 本地用量统计（`MetricsLog`、`stepMetrics`）：只写数字和白名单标签，追加到 `$DSH_HOME/attention-context/metrics.jsonl`；用 `scripts/metrics-summary.mjs` 汇总。 |
 | `src/quotes.ts` | 折叠时按定位保留原文（`parseQuotes`、`resolveQuote`、`withExcerpts`），含单段与单次折叠的长度上限。 |
 | `src/recall.ts` | 多层历史召回（`recallBlock`、`recallBlocks`、`expandDeepSeqs`）：默认返回子块摘要目录，`deep: true` 递归穿透底层叶节点原文。 |
 | `src/tools.ts` | 模型工具：`context_tidy`（无参触发整理）、`context_recall`（单/多块 + `deep`）、`context_blocks`、`context_compact`（请求提前重整）。 |

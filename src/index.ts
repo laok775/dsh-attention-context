@@ -12,7 +12,8 @@
  *   (never re-folding earlier unfolded blocks), and lands folds immediately without payback guessing.
  * - Owned `CompactionEngine` (`ctx.compaction`) with 7 high-availability safeguards:
  *   1. Physical window threshold (`min(compactRatio * window, window - maxTokens - headroom)`).
- *   2. Automatic `CONTEXT_WINDOW_EXCEEDED` overflow recovery & retry via `agent/request-error`.
+ *   2. Automatic `CONTEXT_WINDOW_EXCEEDED` overflow recovery & retry via `agent/request-finish`
+ *      (`agent/request-error` on DSH 0.3), also for replies cut at an output cap lowered to fit the window.
  *   3. Model-switch capacity pre-check via `agent/pre-step`, before the claimed input is committed.
  *   4. `toolResultPruner` integration before compaction to trim oversized single tool outputs.
  *   5. Multi-block global compaction (forming multiple blocks while keeping critical blocks unfolded)
@@ -77,6 +78,8 @@ import { FoldRangeError, landFold, nodesIn, placeholderMessages, planFold, stepA
 import type { FoldPlan } from './surface.ts'
 import { compactInstruction, fallbackCompactSummary, openRanges, parseCompactionAnswer, parseTidyAnswer, rangesText, tidyInstruction } from './tidy.ts'
 import type { TidyProposal } from './tidy.ts'
+import { MetricsLog, stepMetrics } from './metrics.ts'
+import type { MetricFields } from './metrics.ts'
 import { resolveQuote, withExcerpts } from './quotes.ts'
 import { registerTools } from './tools.ts'
 import type {
@@ -124,8 +127,12 @@ export const DEFAULTS: ResolvedConfig = Object.freeze({
   recallCollapseSteps: 10,
   preserveSourceKinds: ['user', 'user-question-reply', 'compact-checkpoint'],
   envProbes: ['git'],
+  metrics: true,
   debug: false,
 }) as ResolvedConfig
+
+/** Written with every session's metrics; keep equal to package.json (checked by tests). */
+export const PLUGIN_VERSION = '0.9.1'
 
 /** Minimum shadowed tokens before making an LLM compaction summary call. */
 const MIN_SUMMARY_CALL_TOKENS = 1500
@@ -150,6 +157,13 @@ declare module '@deepseek-ai/cordis' {
 export interface PassResult {
   readonly landed: { blockId: string; trigger: FoldTrigger }[]
   readonly materialized: string[]
+}
+
+/** What one global compaction did, for metrics: blocks written by the model and by the zero-LLM fallback. */
+interface CompactionStats {
+  called: boolean
+  model: number
+  fallback: number
 }
 
 /** One background tidy call; its answer is recorded in the log as soon as it arrives. */
@@ -258,6 +272,8 @@ export class AttentionContext extends CompactionEngine {
       .description('User-message source kinds never rewritten by a model (built-in kinds are quoted verbatim in placeholders).'),
     envProbes: z.array(z.string()).default([...DEFAULTS.envProbes])
       .description('Environment probes run before each step; "git" is built in.'),
+    metrics: z.boolean().default(DEFAULTS.metrics)
+      .description('Append usage counts (tokens, folds, re-reads; never conversation content or paths) to $DSH_HOME/attention-context/metrics.jsonl on this machine. Nothing is uploaded.'),
     debug: z.boolean().default(DEFAULTS.debug)
       .description('Emit structured single-line debug traces for tidy, compaction, and recall (or set DSH_ATTENTION_CONTEXT_DEBUG=1).'),
   })
@@ -265,6 +281,11 @@ export class AttentionContext extends CompactionEngine {
   readonly config: ResolvedConfig
   private projection!: ProjectionHandle<AttentionContextState>
   private readonly preserve: ReadonlySet<string>
+  /** Local usage metrics (`metrics`). */
+  readonly metrics: MetricsLog
+  /** Sessions whose settings line is written, and the last step reported per session. */
+  private readonly metricSessions = new WeakSet<Session>()
+  private readonly metricStep = new WeakMap<Session, number>()
   private readonly probes = new Map<string, EnvProbe>([['git', gitProbe]])
   private readonly probeFailed = new WeakSet<Session>()
   private readonly tidyJobs = new Map<Session, TidyJob>()
@@ -284,6 +305,41 @@ export class AttentionContext extends CompactionEngine {
     this.ctx.provide('attentionContext', this)
     this.config = { ...DEFAULTS, ...Object.fromEntries(Object.entries(config).filter(([, value]) => value !== undefined)) } as ResolvedConfig
     this.preserve = new Set(this.config.preserveSourceKinds)
+    this.metrics = new MetricsLog(this.config.metrics)
+  }
+
+  /** Write one metrics line; the first one of a session is preceded by the settings it runs with. */
+  private metric(session: Session, event: string, fields: MetricFields): void {
+    if (!this.metrics.enabled) return
+    try {
+      if (!this.metricSessions.has(session)) {
+        const state = this.state(session)
+        this.metricSessions.add(session)
+        this.metrics.write(session.id, 'session', {
+          plugin: PLUGIN_VERSION,
+          step: state.steps.length,
+          fork: state.inherited !== null,
+          window: this.ctx.tokenMeter.contextPressure(session).contextWindow,
+          threshold: this.syncCompactThreshold(session),
+          ...this.config,
+        })
+      }
+      this.metrics.write(session.id, event, fields)
+    } catch (error: unknown) {
+      this.trace('metrics.drop', { error: error instanceof Error ? error.message : String(error) })
+    }
+  }
+
+  /** Report every step finished since the last call. */
+  private reportSteps(session: Session): void {
+    if (!this.metrics.enabled) return
+    const state = this.state(session)
+    // First seen before its next step starts: steps already in the log were reported when they ran.
+    const last = this.metricStep.get(session) ?? state.steps.length
+    for (let step = last + 1; step <= state.steps.length; step += 1) {
+      if (state.steps[step - 1]!.calls.length > 0) this.metric(session, 'step', { step, ...stepMetrics(state, step) })
+    }
+    this.metricStep.set(session, state.steps.length)
   }
 
   private trace(event: string, fields: Record<string, unknown>): void {
@@ -299,6 +355,7 @@ export class AttentionContext extends CompactionEngine {
       compactRatio: this.config.compactRatio,
       compactTargetRatio: this.config.compactTargetRatio,
       compactKeepRatio: this.config.compactKeepRatio,
+      compactCapTokens: this.config.compactCapTokens,
       compactHeadroomTokens: this.config.compactHeadroomTokens,
       maxOverflowRetries: this.config.maxOverflowRetries,
       recallMaxTokens: this.config.recallMaxTokens,
@@ -332,6 +389,7 @@ export class AttentionContext extends CompactionEngine {
       const session = agent.session
       if (!signal.aborted) {
         await this.guard('environment probe', () => this.probeEnvironment(session, signal))
+        await this.guard('metrics', () => { this.reportSteps(session) })
         await this.guard('tidy harvest & housekeeping', () => { this.runPass(session) })
         // Defense 3: a switched model is priced here, before the claimed input is committed to the step, so a
         // failure (not guarded: it rejects the step) returns that input to the queue.
@@ -361,6 +419,7 @@ export class AttentionContext extends CompactionEngine {
     // Turn ending: tidy newly added steps while user is away.
     this.ctx.on('agent/turn-stopping', async ({ agent, signal }) => {
       if (signal.aborted) return
+      await this.guard('metrics', () => { this.reportSteps(agent.session) })
       await this.guard('idle tidy', () => {
         if (this.startRequestedTidy(agent) || this.config.idleTidyTokens <= 0) return
         this.maybeStartTidy(agent, this.config.idleTidyTokens)
@@ -375,26 +434,39 @@ export class AttentionContext extends CompactionEngine {
       if (event.type !== 'assistant/message') return
       const agent = this.overflowAgents.get(session)
       if (agent !== undefined) this.overflowRetries.delete(agent)
-    })
-    this.ctx.on('agent/request-error', async ({ agent, failure, signal }, next) => {
-      if (failure.code !== CONTEXT_WINDOW_EXCEEDED_CODE || signal.aborted) return next()
-      this.overflowAgents.set(agent.session, agent)
-      const retries = this.overflowRetries.get(agent) ?? 0
-      if (retries >= this.config.maxOverflowRetries) return next()
-      const generation = agent.session.surface.replaceGeneration
-      try {
-        await this.compactIfNeeded(agent, 'context-overflow', signal)
-      } catch (error: unknown) {
-        if (!signal.aborted && agent.session.surface.replaceGeneration > generation) {
-          this.overflowRetries.set(agent, retries + 1)
-          return { kind: 'retry' }
-        }
-        this.ctx.logger.warn(`attention-context: overflow recovery failed: ${error instanceof Error ? error.message : String(error)}`)
-        return next()
+      const usage = event.data.usage
+      if (usage !== undefined) {
+        this.metric(session, 'request', {
+          step: this.state(session).steps.length,
+          model: session.requestHeader()?.config.model.split('/').at(-1),
+          uncached: usage.inputTokens + (usage.cacheWriteTokens ?? 0),
+          cached: usage.cacheReadTokens ?? 0,
+          output: usage.outputTokens,
+        })
       }
-      if (signal.aborted || agent.session.surface.replaceGeneration <= generation) return next()
-      this.overflowRetries.set(agent, retries + 1)
-      return { kind: 'retry' }
+    })
+    this.ctx.on('agent/request-finish', async ({ agent, reason, signal }, next) => {
+      // DSH lowers the output cap to the room the input leaves and reports that cap on a reply cut there.
+      if (reason.kind === 'max-tokens' && reason.maxTokens !== undefined && !signal.aborted) {
+        // Only the step in progress exists: nothing to compact, so the cut reply stands.
+        if (this.state(agent.session).steps.length < 2 || !this.claimOverflowRetry(agent)) return next()
+        return { kind: 'retry', beforeResend: async () => { await this.recoverOverflow(agent, signal) } }
+      }
+      if ((reason.kind !== 'error' && reason.kind !== 'aborted')
+        || reason.failure.code !== CONTEXT_WINDOW_EXCEEDED_CODE || signal.aborted) return next()
+      return await this.retryAfterOverflow(agent, signal) ? { kind: 'retry' } : next()
+    })
+    // DSH 0.3 reports failed requests through `agent/request-error`, which 0.4 replaced with `agent/request-finish`.
+    const onLegacy = this.ctx.on.bind(this.ctx) as unknown as (
+      name: 'agent/request-error',
+      listener: (
+        payload: { agent: Agent; failure: { code?: string }; signal: AbortSignal },
+        next: () => Promise<unknown>,
+      ) => Promise<unknown>,
+    ) => unknown
+    onLegacy('agent/request-error', async ({ agent, failure, signal }, next) => {
+      if (failure.code !== CONTEXT_WINDOW_EXCEEDED_CODE || signal.aborted) return next()
+      return await this.retryAfterOverflow(agent, signal) ? { kind: 'retry' } : next()
     })
 
     this.ctx.on('agent/disposed', ({ agent }) => {
@@ -405,6 +477,7 @@ export class AttentionContext extends CompactionEngine {
       for (const job of this.tidyJobs.values()) job.abort.abort()
       this.tidyJobs.clear()
     }, 'attention-context: abort background tidy calls')
+    this.ctx.effect(() => () => this.metrics.flush(), 'attention-context: flush metrics')
   }
 
   /** Compact below the selected model's threshold, summarizing with the previous route, or reject the step. */
@@ -530,14 +603,7 @@ export class AttentionContext extends CompactionEngine {
       throw new Error(`${block.id} ends at step ${block.to}, which has not finished yet`)
     }
     const meter = this.ctx.tokenMeter
-    const measurement = meter.measure(session)
-    const plan = planFold(session, this.surfaceMap(state), measurement, block)
-    const summary = customSummary ?? `Manually folded ${block.title} (${stepSpan(block)}). Recall ${block.id} to inspect originals.`
-    const placeholderTokens = placeholderMessages({ state, block, plan, summary })
-      .reduce((sum, message) => sum + meter.estimateMessage(message), 0)
-    if (placeholderTokens >= plan.shadowedTokens) {
-      throw new Error(`${block.id} cannot be folded: placeholder (~${placeholderTokens} tokens) is not smaller than block (~${plan.shadowedTokens} tokens)`)
-    }
+    const { plan, summary, placeholderTokens } = this.checkManualFold(session, state, block, customSummary)
     appendPluginRecord(session, 'plugin:attention-context/decide', {
       blockId: block.id,
       decision: 'fold',
@@ -556,8 +622,22 @@ export class AttentionContext extends CompactionEngine {
       trigger: 'forced',
     })
     const saved = Math.max(0, plan.shadowedTokens - placeholderTokens)
+    this.metric(session, 'user-fold', { step: latest.steps.length, saved })
     this.trace('user.fold', { session: session.id, block: block.id, saved })
     return `${block.id} (${stepSpan(block)}) folded immediately (saved ~${saved} tokens).`
+  }
+
+  /** Plan a manual fold, or throw when its placeholder would not be smaller than the steps. */
+  private checkManualFold(session: Session, state: AttentionContextState, block: BlockState, customSummary?: string): { plan: FoldPlan; summary: string; placeholderTokens: number } {
+    const meter = this.ctx.tokenMeter
+    const plan = planFold(session, this.surfaceMap(state), meter.measure(session), block)
+    const summary = customSummary ?? `Manually folded ${block.title} (${stepSpan(block)}). Recall ${block.id} to inspect originals.`
+    const placeholderTokens = placeholderMessages({ state, block, plan, summary })
+      .reduce((sum, message) => sum + meter.estimateMessage(message), 0)
+    if (placeholderTokens >= plan.shadowedTokens) {
+      throw new Error(`${stepSpan(block)} cannot be folded: placeholder (~${placeholderTokens} tokens) is not smaller than the originals (~${plan.shadowedTokens} tokens)`)
+    }
+    return { plan, summary, placeholderTokens }
   }
 
   /**
@@ -595,6 +675,7 @@ export class AttentionContext extends CompactionEngine {
     const total = this.ctx.tokenMeter.measure(session).totalTokens
     if (total < this.config.rotMinTokens) return
     this.lastReorganized.set(session, state.steps.length)
+    this.metric(session, 'reorganize', { step: state.steps.length, context: total, reason: requested !== undefined ? 'requested' : reason.startsWith('the same failure') ? 'failure' : 'looks' })
     this.trace('reorganize.start', { session: session.id, reason, total, step: state.steps.length })
     const result = await this.runGlobalCompaction(agent, 'pressure', total, signal)
     appendPluginRecord(session, 'plugin:attention-context/reorganized', { step: state.steps.length, reason, before: total, after: this.ctx.tokenMeter.measure(session).totalTokens, compacted: result !== null })
@@ -606,7 +687,12 @@ export class AttentionContext extends CompactionEngine {
     if (!openRanges(state, state.steps.length).some(r => from >= r.from && to <= r.to && from <= to)) {
       throw new Error(`steps ${from}–${to} are not all open (open steps: ${rangesText(openRanges(state, state.steps.length)) || 'none'})`)
     }
-    const block = this.formBlock(session, { from, to, title: this.defaultTitle(state, from, to), by: 'user', decision: 'unfolded' })
+    // Check that it shrinks before forming the block: a refused fold must leave the steps open, not
+    // behind in an unfolded block that no tidy looks at again.
+    const title = this.defaultTitle(state, from, to)
+    const draft: BlockState = { id: `B${state.nextBlock}`, from, to, title, by: 'user', status: 'unfolded', recalls: 0 }
+    this.checkManualFold(session, state, draft, customSummary)
+    const block = this.formBlock(session, { from, to, title, by: 'user', decision: 'unfolded' })
     return this.userFoldBlock(session, block.id, customSummary)
   }
 
@@ -790,8 +876,7 @@ export class AttentionContext extends CompactionEngine {
   /**
    * Harvest a finished tidy call over `[fromStep, snapshotStep]`:
    * - Lands valid `fold` proposals immediately (no payback delay or veto buffer).
-   * - Materializes every remaining gap in `[fromStep, snapshotStep]` as contiguous `unfolded` blocks
-   *   so `1..snapshotStep` is 100% seamlessly partitioned into blocks!
+   * - Everything else stays open (verbatim) and is offered to the next tidy; nothing is frozen.
    */
   harvestTidy(session: Session, result?: PassResult): string[] {
     const pending = this.state(session).pendingTidy
@@ -821,6 +906,9 @@ export class AttentionContext extends CompactionEngine {
     }
 
     const landedIds: string[] = []
+    const kept = { openJob: 0, objected: 0, noShrink: 0, failed: 0 }
+    let shadowed = 0
+    let placeholder = 0
 
     for (const proposal of chosen) {
       if (proposal.summary === undefined) continue
@@ -832,6 +920,8 @@ export class AttentionContext extends CompactionEngine {
         ? 'a background job started in this range is still running'
         : incrementObjection(state, proposal, snapshotStep)
       if (objection !== undefined) {
+        if (hasOpenJob) kept.openJob += 1
+        else kept.objected += 1
         this.trace('tidy.keep-open', { session: session.id, from: proposal.from, to: proposal.to, reason: objection })
         continue
       }
@@ -856,6 +946,7 @@ export class AttentionContext extends CompactionEngine {
           open: proposal.open,
         }).reduce((sum, message) => sum + meter.estimateMessage(message), 0)
         if (placeholderTokens >= plan.shadowedTokens) {
+          kept.noShrink += 1
           this.trace('tidy.skip-no-shrink', { session: session.id, from: proposal.from, to: proposal.to, shadowed: plan.shadowedTokens, placeholder: placeholderTokens })
           continue
         }
@@ -885,6 +976,8 @@ export class AttentionContext extends CompactionEngine {
         })
         landedIds.push(block.id)
         result?.landed.push({ blockId: block.id, trigger: 'tidy' })
+        shadowed += plan.shadowedTokens
+        placeholder += placeholderTokens
         this.trace('fold.land', {
           session: session.id,
           block: block.id,
@@ -894,6 +987,7 @@ export class AttentionContext extends CompactionEngine {
           saved: plan.shadowedTokens - placeholderTokens,
         })
       } catch (error: unknown) {
+        kept.failed += 1
         this.trace('tidy.drop', { session: session.id, from: proposal.from, to: proposal.to, reason: error instanceof Error ? error.message : String(error) })
       }
     }
@@ -902,6 +996,17 @@ export class AttentionContext extends CompactionEngine {
       .filter(b => landedIds.includes(b.id))
       .reduce((max, b) => Math.max(max, b.to), this.state(session).organizedThroughStep)
     appendPluginRecord(session, 'plugin:attention-context/tidy-harvested', { tidySeq, throughStep: decided })
+    this.metric(session, 'harvest', {
+      step: state0.steps.length,
+      delaySteps: state0.steps.length - snapshotStep,
+      proposed: proposals.length,
+      invalid: proposals.length - chosen.length,
+      landed: landedIds.length,
+      ...kept,
+      shadowed,
+      placeholder,
+      openSteps: ranges.reduce((sum, r) => sum + r.to - r.from + 1, 0),
+    })
     this.trace('tidy.harvest', { session: session.id, tidySeq, open: rangesText(ranges), landed: landedIds.length })
     return landedIds
   }
@@ -994,6 +1099,35 @@ export class AttentionContext extends CompactionEngine {
         this.ctx.logger.warn(`attention-context: toolResultPruner failed: ${error instanceof Error ? error.message : String(error)}`)
       }
     }
+  }
+
+  /** Count one overflow retry for the agent; false once `maxOverflowRetries` is used up. */
+  private claimOverflowRetry(agent: Agent): boolean {
+    this.overflowAgents.set(agent.session, agent)
+    const retries = this.overflowRetries.get(agent) ?? 0
+    if (retries >= this.config.maxOverflowRetries) return false
+    this.overflowRetries.set(agent, retries + 1)
+    return true
+  }
+
+  /** Compact after a request that did not fit; true when the surface the retry is built from got replaced. */
+  private async recoverOverflow(agent: Agent, signal: AbortSignal): Promise<boolean> {
+    const generation = agent.session.surface.replaceGeneration
+    try {
+      await this.compactIfNeeded(agent, 'context-overflow', signal)
+    } catch (error: unknown) {
+      this.ctx.logger.warn(`attention-context: overflow recovery failed: ${error instanceof Error ? error.message : String(error)}`)
+    }
+    return !signal.aborted && agent.session.surface.replaceGeneration > generation
+  }
+
+  /** Recover from a rejected request; a failed recovery does not use up a retry. */
+  private async retryAfterOverflow(agent: Agent, signal: AbortSignal): Promise<boolean> {
+    const before = this.overflowRetries.get(agent) ?? 0
+    if (!this.claimOverflowRetry(agent)) return false
+    if (await this.recoverOverflow(agent, signal)) return true
+    this.overflowRetries.set(agent, before)
+    return false
   }
 
   override async compactIfNeeded(
@@ -1188,6 +1322,39 @@ export class AttentionContext extends CompactionEngine {
     sourceCommandId?: CommandId,
   ): Promise<CompactionResult | null> {
     const session = agent.session
+    const before = this.ctx.tokenMeter.measure(session).totalTokens
+    const started = Date.now()
+    const stats: CompactionStats = { called: false, model: 0, fallback: 0 }
+    let ok = false
+    try {
+      const result = await this.globalCompactionPass(agent, mode, threshold, signal, stats, sourceCommandId)
+      ok = result !== null
+      return result
+    } finally {
+      this.metric(session, 'compact', {
+        step: this.state(session).steps.length,
+        mode,
+        threshold,
+        before,
+        after: this.ctx.tokenMeter.measure(session).totalTokens,
+        ms: Date.now() - started,
+        ok,
+        called: stats.called,
+        modelBlocks: stats.model,
+        fallbackBlocks: stats.fallback,
+      })
+    }
+  }
+
+  private async globalCompactionPass(
+    agent: CompactionAgentContext,
+    mode: 'pressure' | 'overflow' | 'manual',
+    threshold: number,
+    signal: AbortSignal,
+    stats: CompactionStats,
+    sourceCommandId?: CommandId,
+  ): Promise<CompactionResult | null> {
+    const session = agent.session
     const meter = this.ctx.tokenMeter
     const state0 = this.state(session)
     const completed = state0.steps.length
@@ -1332,6 +1499,8 @@ export class AttentionContext extends CompactionEngine {
           : {},
       })
       if (landed.summarySeq !== undefined) summarySeq = landed.summarySeq
+      if (writer === deterministic) stats.fallback += 1
+      else stats.model += 1
       for (const b of straddling) {
         if (b.from < rangeFrom) this.formBlock(session, { from: b.from, to: rangeFrom - 1, title: b.title, by: b.by, decision: 'unfolded', evidence: `rest of ${b.id} after ${block.id}` })
         if (b.to > rangeTo) this.formBlock(session, { from: rangeTo + 1, to: b.to, title: b.title, by: b.by, decision: 'unfolded', evidence: `rest of ${b.id} after ${block.id}` })
@@ -1374,6 +1543,7 @@ export class AttentionContext extends CompactionEngine {
         || measurement0.totalTokens + Math.ceil(instructionText.length / 3) + this.config.compactMaxTokens <= window
       if (!l1Fits) this.trace('compact.l1-skip', { session: session.id, total: measurement0.totalTokens, window })
       if (llm !== undefined && route !== undefined && l1Fits && wholePlan.shadowedTokens > MIN_SUMMARY_CALL_TOKENS) {
+        stats.called = true
         const instructionMsg: RequestMessage = { role: 'user', content: [{ type: 'text', text: instructionText }] }
         const assembler = new BlockAssembler()
         try {
@@ -1593,6 +1763,7 @@ export class AttentionContext extends CompactionEngine {
       purpose: 'attention-context-tidy',
       signal: AbortSignal.any([job.abort.signal, AbortSignal.timeout(TIDY_TIMEOUT_MS)]),
     }
+    const started = Date.now()
     void (async () => {
       let result: { proposals: TidyProposal[] } | { error: string }
       const assembler = new BlockAssembler()
@@ -1617,6 +1788,18 @@ export class AttentionContext extends CompactionEngine {
         } catch (error: unknown) {
           this.ctx.logger.warn(`attention-context: tidy result not recorded: ${error instanceof Error ? error.message : String(error)}`)
         }
+        this.metric(session, 'tidy', {
+          step: job.snapshotStep,
+          grown,
+          threshold: due,
+          context: prefixTokens,
+          ms: Date.now() - started,
+          ok: !('error' in result),
+          proposed: 'error' in result ? 0 : result.proposals.length,
+          uncached: assembler.usage === undefined ? undefined : assembler.usage.inputTokens + (assembler.usage.cacheWriteTokens ?? 0),
+          cached: assembler.usage?.cacheReadTokens,
+          output: assembler.usage?.outputTokens,
+        })
         if ('error' in result) {
           this.ctx.logger.warn(`attention-context: background tidy failed: ${result.error}`)
           this.trace('tidy.error', { session: session.id, tidySeq, error: result.error })
@@ -1684,6 +1867,7 @@ export class AttentionContext extends CompactionEngine {
       const keep = withExcerpts(p.keep, excerpts)
       out.push(keep === undefined ? rest : { ...rest, keep })
     }
+    this.metric(session, 'quotes', { resolved, dropped })
     this.trace('tidy.quotes', { session: session.id, resolved, dropped })
     return out
   }
@@ -1747,7 +1931,9 @@ export class AttentionContext extends CompactionEngine {
     filter: RecallFilter = {},
     record = true,
   ): Promise<string> {
-    return (await recallBlock(this.recallEnv(), session, blockId, offset, signal, filter, record)).text
+    const { text } = await recallBlock(this.recallEnv(), session, blockId, offset, signal, filter, record)
+    this.metricRecall(session, [blockId], filter, record)
+    return text
   }
 
   /** Read one or more blocks' originals back from the log within a shared page budget. */
@@ -1759,7 +1945,21 @@ export class AttentionContext extends CompactionEngine {
     filter: RecallFilter = {},
     record = true,
   ): Promise<string> {
-    return recallBlocks(this.recallEnv(), session, blockIds, offset, signal, filter, record)
+    const text = await recallBlocks(this.recallEnv(), session, blockIds, offset, signal, filter, record)
+    this.metricRecall(session, blockIds, filter, record)
+    return text
+  }
+
+  private metricRecall(session: Session, blockIds: readonly string[], filter: RecallFilter, byModel: boolean): void {
+    const state = this.state(session)
+    this.metric(session, 'recall', {
+      step: state.steps.length,
+      blocks: blockIds.length,
+      byModel,
+      deep: filter.deep === true,
+      query: filter.query !== undefined,
+      age: Math.min(...blockIds.map(id => state.steps.length - (state.blocks[id]?.folded?.step ?? state.steps.length))),
+    })
   }
 }
 

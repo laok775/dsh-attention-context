@@ -247,6 +247,7 @@ describe('Web Client UI bundle (client.js)', () => {
           currentTokens: 2800, recalls: 0, toolCount: 4,
         },
       ],
+      spans: [{ kind: 'open', from: 16, to: 20, tokens: 3_400 }],
     }
     const renderedRichZh = JSON.stringify(viewEntry.component({
       useProjection: (key: string) => {
@@ -282,8 +283,33 @@ describe('Web Client UI bundle (client.js)', () => {
     expect(renderedRichZh).toContain('原话 ×2')
     expect(renderedRichZh).toContain('占 ~2.8K 原文')
     expect(renderedRichZh).toContain('Active parser spec')
-    expect(renderedRichZh).toContain('新增展开区（待下次整理）')
-    expect(renderedRichZh).toContain('约 3.4K 原文')
+    expect(renderedRichZh).toContain('开放步骤')
+    expect(renderedRichZh).toContain('~3.4K')
+
+    // Steps compacted without blocks (stock engine) and open steps between blocks are labelled, never blank;
+    // the compaction marker honours compactCapTokens on a large window.
+    const checkpointZh = JSON.stringify(viewEntry.component({
+      useProjection: (key: string) => (key === 'attentionContext'
+        ? {
+            ...richWire,
+            inheritance: undefined,
+            blocks: [{ ...richWire.blocks[2]!, from: 13, to: 15 }],
+            spans: [
+              { kind: 'checkpoint', from: 1, to: 9, tokens: 2_000 },
+              { kind: 'open', from: 10, to: 12, tokens: 900 },
+              { kind: 'open', from: 16, to: 20, tokens: 3_400 },
+            ],
+          }
+        : key === 'contextPressure' ? { usedTokens: 42_000, contextWindow: 1_000_000 } : undefined),
+      t: (k: string) => locales['attentionContext']?.zh?.[k] ?? k,
+      runCommand: viewInjected.runCommand,
+    }))
+    expect(checkpointZh).toContain('dac-seg dac-seg-compacted dac-seg-static')
+    expect(checkpointZh).toContain('步骤 1–9 · 已压缩成一份摘要，没有分块 · ~2.0K')
+    expect(checkpointZh).toContain('步骤 10–12 · 开放')
+    expect(checkpointZh).toContain('已由 DSH 压缩')
+    expect(checkpointZh).toContain('400.0K')
+    expect(checkpointZh).not.toContain('700.0K')
     // Multi-level explicit action labels exist in Chinese locale.
     expect(locales['attentionContext']?.zh?.['action.foldNow']).toBe('手动折叠')
     expect(locales['attentionContext']?.zh?.['action.childDir']).toBe('查看子块目录')

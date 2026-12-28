@@ -76,6 +76,8 @@ export interface AttentionContextConfig {
   envProbes?: string[]
   /** Emit structured single-line debug traces for tidy, compaction, and recall (also enabled by `DSH_ATTENTION_CONTEXT_DEBUG=1`). Defaults to `false`. */
   debug?: boolean
+  /** Append usage counts (never content or paths) to `$DSH_HOME/attention-context/metrics.jsonl`; local only. Defaults to `true`. */
+  metrics?: boolean
 }
 
 /** Fully resolved configuration. */
@@ -246,10 +248,25 @@ export interface WireStrategyView {
   readonly compactRatio: number
   readonly compactTargetRatio: number
   readonly compactKeepRatio: number
+  readonly compactCapTokens: number
   readonly compactHeadroomTokens: number
   readonly maxOverflowRetries: number
   readonly recallMaxTokens: number
   readonly recallCollapseSteps: number
+}
+
+/**
+ * A stretch of steps no active block covers, so clients never have to guess what fills it:
+ * - `'open'`: verbatim steps, offered to the next tidy (between blocks or at the tail).
+ * - `'checkpoint'`: replaced by one summary that a compaction without blocks wrote (DSH's stock
+ *   engine before this plugin was loaded, or a region compaction).
+ */
+export interface WireSpanView {
+  readonly kind: 'open' | 'checkpoint'
+  readonly from: number
+  readonly to: number
+  /** Estimated tokens the stretch holds on the live surface. */
+  readonly tokens: number
 }
 
 /** Client-visible projection view for one session's attention context (`useProjection('attentionContext')`). */
@@ -282,6 +299,8 @@ export interface AttentionContextWireView {
   readonly overhead: OverheadStats
   readonly inheritance?: WireInheritanceView | undefined
   readonly blocks: readonly WireBlockView[]
+  /** Every stretch of steps outside the active blocks, in step order. */
+  readonly spans: readonly WireSpanView[]
   readonly strategy: WireStrategyView
 }
 

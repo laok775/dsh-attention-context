@@ -9,13 +9,19 @@ import { defineContentToolFixture } from '@deepseek-ai/dsh-tool-testkit'
 import TokenMeter from '@deepseek-ai/dsh-token-meter'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
-import { mkdtempSync } from 'node:fs'
+import { mkdtempSync, readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import * as JsonlSessionPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
 import SessionQuerySqlite from '@deepseek-ai/dsh-session-query-sqlite'
 import AttentionContext from '../src/index.ts'
 import type { AttentionContextConfig } from '../src/index.ts'
+
+/** Minor version of the DSH checkout under test (`DSH_ROOT` or a sibling directory). */
+export const DSH_MINOR = Number((JSON.parse(readFileSync(
+  join(process.env['DSH_ROOT'] ?? fileURLToPath(new URL('../../deepseek-harness', import.meta.url)), 'package.json'), 'utf8',
+)) as { version: string }).version.split('.')[1])
 
 /** One scripted model step: single tool call, parallel tool calls, or final text. */
 export type ScriptStep =
@@ -36,6 +42,8 @@ export class ScriptedAdapter extends LlmAdapter {
   compactFailures = 0
   /** Emit a CONTEXT_WINDOW_EXCEEDED failure on the specified 0-based main request index (once). */
   overflowOnceAtRequest: number | undefined
+  /** Answer the overflowing request with a reply cut at a lowered output cap instead of an error. */
+  overflowCut = false
   private overflowFired = false
   private tidyCount = 0
   private compactCount = 0
@@ -85,6 +93,12 @@ export class ScriptedAdapter extends LlmAdapter {
     this.requests.push(options)
     if (this.overflowOnceAtRequest === n && !this.overflowFired) {
       this.overflowFired = true
+      if (this.overflowCut) {
+        yield { type: 'block-start', index: 0, blockType: 'text' }
+        yield { type: 'block-end', index: 0, block: { type: 'text', text: 'CUT REPLY' } }
+        yield { type: 'finish', reason: { kind: 'max-tokens', maxTokens: 1_024 } }
+        return
+      }
       yield { type: 'finish', reason: { kind: 'error', failure: { code: CONTEXT_WINDOW_EXCEEDED_CODE, message: 'context window exceeded' } } }
       return
     }
@@ -133,6 +147,7 @@ export interface RunOptions {
   readonly compactFailures?: number
   readonly compactTruncated?: boolean
   readonly overflowOnceAtRequest?: number
+  readonly overflowCut?: boolean
   readonly workingDirectory?: boolean
   readonly persist?: boolean
   readonly setup?: (ctx: Context) => Promise<void> | void
@@ -170,7 +185,8 @@ export async function run(script: readonly ScriptStep[], options: RunOptions = {
   adapter.compactFailures = options.compactFailures ?? 0
   adapter.compactTruncated = options.compactTruncated ?? false
   adapter.overflowOnceAtRequest = options.overflowOnceAtRequest
-  const plugin = await ctx.plugin(AttentionContext, { envProbes: [], backgroundTidy: false, ...options.config })
+  adapter.overflowCut = options.overflowCut ?? false
+  const plugin = await ctx.plugin(AttentionContext, { envProbes: [], backgroundTidy: false, metrics: false, ...options.config })
   if (options.now !== undefined) ctx.attentionContext.now = options.now
   const history = new Map<string, SessionEvent[]>()
   ctx.on('session/event', (session, event) => {
@@ -183,9 +199,7 @@ export async function run(script: readonly ScriptStep[], options: RunOptions = {
       seqs.flatMap((seq) => { const event = history.get(session.id)?.[seq]; return event === undefined ? [] : [event] }))
   }
   await options.setup?.(ctx)
-  const agent = options.persist === true
-    ? (await ctx.agents.create({ sessionId: SessionId('attention-context'), agentOptions: { provider: 'mock', model: 'mock' } })).agent
-    : await ctx.agentLoop.create(SessionId('attention-context'), { provider: 'mock', model: 'mock' })
+  const { agent } = await ctx.agents.create({ sessionId: SessionId('attention-context'), agentOptions: { provider: 'mock', model: 'mock' } })
   const events: SessionEvent[] = []
   ctx.on('session/event', (session, event) => { if (session === agent.session) events.push(event) })
   const allTurns = ['please do the task', ...options.turns ?? []]

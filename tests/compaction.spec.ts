@@ -7,7 +7,7 @@ import CommandsPlugin from '@deepseek-ai/dsh-commands'
 import * as CommandCompactPlugin from '@deepseek-ai/dsh-command-compact'
 import ToolResultPruner from '@deepseek-ai/dsh-compaction-tool-result-pruner'
 import { toolPairingBalancedAfter, toolPairingBalancedBefore } from '@deepseek-ai/dsh-compaction'
-import { records, requestText, run, toolResultText } from './fixture.ts'
+import { DSH_MINOR, records, requestText, run, toolResultText } from './fixture.ts'
 import type { ScriptStep } from './fixture.ts'
 
 const bash = (command: string): ScriptStep => ({ tool: 'bash', args: { command } })
@@ -114,6 +114,24 @@ describe('CompactionEngine takeover & multi-block global compaction', () => {
       expect(adapter.requests.length).toBe(7) // 6 normal steps + 1 overflow retry
       const globals = Object.values(service.state(agent.session).blocks).filter(b => b.auto === 'global')
       expect(globals.length).toBeGreaterThan(0)
+    } finally { await ctx.fiber.dispose() }
+  })
+
+  // DSH 0.3 has neither the lowered output cap nor `agent/request-finish`.
+  ;(DSH_MINOR < 4 ? it.skip : it)('Safeguard 2 (lowered output cap): compacts and resends a reply cut for lack of room', async () => {
+    const { ctx, adapter, events } = await run([
+      bash('cat f1'), bash('cat f2'), bash('cat f3'), bash('cat f4'), { text: 'full reply' },
+    ], {
+      contextWindow: 100_000, outputChars: 2000, overflowOnceAtRequest: 4, overflowCut: true,
+      config: { tidyEveryTokens: 0, idleTidyTokens: 0, compactRatio: 0.9, compactHeadroomTokens: 0, maxOverflowRetries: 1 },
+    })
+    try {
+      const folds = records(events, 'plugin:attention-context/folded') as { trigger: string }[]
+      expect(folds.some(f => f.trigger === 'overflow')).toBe(true)
+      expect(adapter.requests.length).toBe(6)
+      const replies = JSON.stringify(events.filter(event => event.type === 'assistant/message'))
+      expect(replies).toContain('full reply')
+      expect(replies).not.toContain('CUT REPLY')
     } finally { await ctx.fiber.dispose() }
   })
 

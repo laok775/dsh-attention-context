@@ -1,5 +1,5 @@
 /**
- * Web client plugin for `dsh-attention-context` (v0.9.0).
+ * Web client plugin for `dsh-attention-context` (v0.9.1).
  *
  * Designed from first principles to integrate natively with DSH's conversation host:
  * - Dynamic width: tracks `--dsh-chat-content-width` and `--dsh-composer-side-clearance`
@@ -60,13 +60,14 @@ window.__ModuleLoader__.load({
       'map.modeSteps': 'By steps',
       'map.range': 'Steps 1–{n}',
       'map.single': 'Step 1',
-      'map.live': 'New',
-      'map.liveSpan': 'Steps {from}–{to} · new unfolded tail',
-      'map.liveSingle': 'Step {from} · new unfolded tail',
+      'map.open': 'Open',
+      'map.openTip': 'open: verbatim, offered to the next tidy',
+      'map.checkpointTip': 'compacted into one summary, no blocks',
+      'map.checkpoint': 'Summary',
       'map.legendCompacted': 'Compacted',
       'map.legendFolded': 'Folded',
       'map.legendUnfolded': 'Unfolded',
-      'map.legendLive': 'New tail',
+      'map.legendOpen': 'Open (verbatim)',
       'roi.savedTitle': 'Context saved by folding',
       'roi.savedSub': 'Freed across {n} fold(s)/compaction(s); every later request sends less context.',
       'roi.savedZero': 'No blocks folded yet.',
@@ -95,14 +96,14 @@ window.__ModuleLoader__.load({
       'filter.all': 'All history',
       'filter.searchPlaceholder': 'Filter blocks by title, summary, or file…',
       'strategy.title': 'Active attention & compaction strategy',
-      'strategy.subtitle': 'All history partitions seamlessly into unfolded (verbatim) and folded (summary) blocks; routine tidy only touches new steps; this plugin owns ctx.compaction.',
-      'strategy.forming.title': 'All-blocks & incremental tidy',
+      'strategy.subtitle': 'Finished work is folded into summary blocks; every other step stays open (verbatim) and is considered again by the next tidy. This plugin owns ctx.compaction.',
+      'strategy.forming.title': 'Open steps & background tidy',
       'strategy.forming.model': 'Main model can trigger background tidying any time via context_tidy (no step numbers).',
-      'strategy.forming.tidyOn': 'Background tidy organizes only new steps after the last pass (in-turn growth {growth} · turn-end {idle}), never re-folding older unfolded blocks to protect prompt cache.',
+      'strategy.forming.tidyOn': 'Background tidy looks at the open steps (in-turn growth {growth} · turn-end {idle}) and only proposes folds; existing blocks are left alone to protect the prompt cache.',
       'strategy.forming.tidyOff': 'Background tidy is off (in-conversation reminders only).',
-      'strategy.forming.immediate': 'Folds land immediately before the next step — no payback guessing or veto delay.',
+      'strategy.forming.immediate': 'Folds land before the next step, unless the same file was edited again or the same failure came back while tidy ran.',
       'strategy.compaction.title': 'Owned compaction (ctx.compaction)',
-      'strategy.compaction.on': 'Triggers at {pct}% of window (capped below window − maxTokens − {headroom} headroom), converging below {target}% while keeping the newest {keep}% verbatim.',
+      'strategy.compaction.on': 'Triggers at {pct}% of the window or {cap} tokens, whichever is smaller (and below window − maxTokens − {headroom} headroom), converging below {target}% while keeping the newest {keep}% verbatim.',
       'strategy.compaction.off': 'Automatic pressure compaction is off (overflow recovery & /compact remain active).',
       'strategy.compaction.multiblock': 'Multi-block compaction keeps critical blocks verbatim, backed by L1/L2/L3 deterministic fallback and up to {retries} automatic overflow retries.',
       'strategy.safety.title': 'Safety & multi-level recall',
@@ -147,11 +148,12 @@ window.__ModuleLoader__.load({
       'field.evidence': 'Trigger',
       'field.note': 'Note',
       'field.queryPlaceholder': 'Search originals by keyword (Enter)…',
-      'liveTail.title': 'New unfolded tail',
-      'liveTail.desc': 'Latest steps kept verbatim until the next tidy pass.',
-      'liveTail.tokens': '~{tokens} verbatim',
+      'span.openTitle': 'Open steps',
+      'span.openDesc': 'Kept verbatim; the next tidy decides whether to fold them.',
+      'span.checkpointDesc': 'Condensed into one summary by a compaction outside this plugin, so there are no blocks to open here.',
+      'span.checkpointTitle': 'Compacted by DSH',
       'empty.title': 'No blocks partitioned yet',
-      'empty.body': 'Finished steps are automatically organized into unfolded and folded blocks as work progresses or when a turn ends. Click "Run tidy" above or run /attention in chat (0 LLM tokens).',
+      'empty.body': 'Finished work is folded into blocks as the task progresses or when a turn ends; everything else stays verbatim. Click "Run tidy" above or run /attention in chat (0 LLM tokens).',
       'empty.filtered': 'No blocks match the current filter.',
       'empty.resetFilter': 'Show active blocks',
       'cmd.unavailable': 'Command execution is not available in this view.',
@@ -189,13 +191,14 @@ window.__ModuleLoader__.load({
       'map.modeSteps': '按步骤',
       'map.range': '步骤 1–{n}',
       'map.single': '步骤 1',
-      'map.live': '新增',
-      'map.liveSpan': '步骤 {from}–{to} · 新增待整理',
-      'map.liveSingle': '步骤 {from} · 新增待整理',
+      'map.open': '开放',
+      'map.openTip': '开放：保持原文，下次整理再考虑',
+      'map.checkpointTip': '已压缩成一份摘要，没有分块',
+      'map.checkpoint': '摘要',
       'map.legendCompacted': '全局压缩',
       'map.legendFolded': '已折叠',
       'map.legendUnfolded': '展开原文',
-      'map.legendLive': '新增待整理',
+      'map.legendOpen': '开放（原文）',
       'roi.savedTitle': '折叠净节省上下文',
       'roi.savedSub': '来自 {n} 次折叠/压缩，后续每步请求持续少发这部分上下文。',
       'roi.savedZero': '尚未落地任何折叠。',
@@ -224,14 +227,14 @@ window.__ModuleLoader__.load({
       'filter.all': '全部历史',
       'filter.searchPlaceholder': '搜索块标题、摘要或文件…',
       'strategy.title': '当前注意力分块与压缩策略',
-      'strategy.subtitle': '全部历史无缝划分为「已折叠」与「展开原文」两类块；日常整理仅处理新增步骤；本插件直接接管 ctx.compaction。',
-      'strategy.forming.title': '全部分块与后台整理',
+      'strategy.subtitle': '做完的工作折叠成摘要块，其余步骤保持原文（开放），下次整理再考虑；本插件接管 ctx.compaction。',
+      'strategy.forming.title': '开放步骤与后台整理',
       'strategy.forming.model': '主模型可通过无参工具 context_tidy 随时触发后台整理。',
-      'strategy.forming.tidyOn': '后台整理仅针对上次整理后的新增步骤（单轮增长 {growth} 或回合结束 {idle} 触发），不回头折旧的展开块以保护前缀缓存。',
+      'strategy.forming.tidyOn': '后台整理查看开放步骤（单轮增长 {growth} 或回合结束 {idle} 触发），只提出折叠；已有的块不动，以保护前缀缓存。',
       'strategy.forming.tidyOff': '后台整理已关闭（仅对话内提醒）。',
-      'strategy.forming.immediate': '整理结果在下一步前直接落地，无需缓存回本猜测或缓冲等待。',
+      'strategy.forming.immediate': '折叠在下一步前落地；如果整理期间又改了同一文件或再次出现同样的失败，这次折叠作废。',
       'strategy.compaction.title': '接管全局压缩（ctx.compaction）',
-      'strategy.compaction.on': '窗口达 {pct}%（且不超 window − maxTokens − {headroom} 安全余量）触发，压缩目标 {target}%，保留最近 {keep}% 原文。',
+      'strategy.compaction.on': '达到窗口的 {pct}% 或 {cap} token（取较小者，且不超 window − maxTokens − {headroom} 安全余量）时触发，压缩目标 {target}%，保留最近 {keep}% 原文。',
       'strategy.compaction.off': '自动压力压缩已关闭（溢出自动恢复与 /compact 仍可用）。',
       'strategy.compaction.multiblock': '支持多块压缩并保留关键原文块，配备三级确定性兜底与最多 {retries} 次溢出自动重试。',
       'strategy.safety.title': '防丢失与多层召回',
@@ -276,11 +279,12 @@ window.__ModuleLoader__.load({
       'field.evidence': '触发依据',
       'field.note': '系统说明',
       'field.queryPlaceholder': '输入关键词检索原文（回车执行）…',
-      'liveTail.title': '新增展开区（待下次整理）',
-      'liveTail.desc': '最新步骤以原文保留，下次整理时将自动划分入块。',
-      'liveTail.tokens': '约 {tokens} 原文',
+      'span.openTitle': '开放步骤',
+      'span.openDesc': '保持原文，下次整理时再决定是否折叠。',
+      'span.checkpointDesc': '这段由本插件之外的压缩合并成了一份摘要，因此没有可展开的分块。',
+      'span.checkpointTitle': '已由 DSH 压缩',
       'empty.title': '当前会话尚未完成首轮分块',
-      'empty.body': '随着对话推进或回合结束，历史步骤会自动无缝划分为展开原文块与已折叠块。也可点击右上角「立即整理」或在聊天中输入 /attention（零模型消耗）。',
+      'empty.body': '做完的工作会随任务推进或在回合结束时折叠成块，其余步骤保持原文。也可点击右上角「立即整理」或在聊天中输入 /attention（零模型消耗）。',
       'empty.filtered': '当前筛选条件下没有匹配的上下文块。',
       'empty.resetFilter': '查看当前生效的块',
       'cmd.unavailable': '当前视图不支持执行命令。',
@@ -592,12 +596,12 @@ window.__ModuleLoader__.load({
   border-color: color-mix(in srgb, var(--dsw-alias-state-business-primary, #2563eb) 28%, transparent);
   color: var(--dsw-alias-state-business-primary, #2563eb);
 }
-.dac-seg-live {
-  background: transparent;
-  border: 1px dashed var(--dsw-alias-border-l3, rgba(128, 128, 128, 0.35));
+.dac-seg-open {
+  background: color-mix(in srgb, var(--dsw-alias-label-tertiary, #6b7280) 10%, transparent);
+  border: 1px dashed color-mix(in srgb, var(--dsw-alias-label-tertiary, #6b7280) 45%, transparent);
   color: var(--dsw-alias-label-tertiary, #6b7280);
-  cursor: default;
 }
+.dac-seg-static { cursor: default; }
 .dac-fork-divider {
   flex: none;
   width: 3px;
@@ -1227,41 +1231,45 @@ window.__ModuleLoader__.load({
       return m ? Number(m[1]) : null
     }
 
-    /** Build contiguous timeline segments over steps 1..currentStep, optionally weighted by token footprint. */
-    function buildTimelineSegments(activeBlocks, currentStep, forkThroughStep, tailTokens) {
+    /**
+     * Build contiguous timeline segments over steps 1..currentStep from the active blocks and the
+     * spans outside them (`open` verbatim steps, `checkpoint` summaries of a block-less compaction).
+     */
+    function buildTimelineSegments(activeBlocks, currentStep, forkThroughStep, spans) {
       if (currentStep <= 0) return []
-      const sorted = activeBlocks.slice().sort((a, b) => a.from - b.from || a.to - b.to)
+      const items = [
+        ...activeBlocks.map(b => ({ from: b.from, to: b.to, block: b })),
+        ...(spans ?? []).map(s => ({ from: s.from, to: s.to, span: s })),
+      ].sort((x, y) => x.from - y.from || x.to - y.to)
       const raw = []
       let cursor = 1
-      const pushLive = (from, to, isTail) => {
-        const stepCount = Math.max(1, to - from + 1)
-        const estTok = isTail && typeof tailTokens === 'number' && tailTokens > 0 ? tailTokens : stepCount * 400
+      const pushSpan = (kind, from, to, tokens) => {
+        const count = to - from + 1
+        const part = (lo, hi, inherited) => raw.push({
+          kind, from: lo, to: hi, tokens: Math.round(tokens * ((hi - lo + 1) / count)), inherited, key: `${kind}-${lo}-${hi}`,
+        })
         if (forkThroughStep && forkThroughStep >= from && forkThroughStep < to) {
-          raw.push({ kind: 'live', from, to: forkThroughStep, tokens: Math.round(estTok * ((forkThroughStep - from + 1) / stepCount)), inherited: true, key: `live-${from}-${forkThroughStep}` })
-          raw.push({ kind: 'live', from: forkThroughStep + 1, to, tokens: Math.round(estTok * ((to - forkThroughStep) / stepCount)), key: `live-${forkThroughStep + 1}-${to}` })
+          part(from, forkThroughStep, true)
+          part(forkThroughStep + 1, to, false)
         } else {
-          raw.push({ kind: 'live', from, to, tokens: estTok, inherited: Boolean(forkThroughStep && to <= forkThroughStep), key: `live-${from}-${to}` })
+          part(from, to, Boolean(forkThroughStep && to <= forkThroughStep))
         }
       }
-      for (const b of sorted) {
-        const start = Math.max(1, b.from)
-        const end = Math.min(currentStep, b.to)
-        if (end < cursor) continue
-        if (start > cursor) pushLive(cursor, start - 1, false)
-        const kind = b.auto === 'global'
-          ? 'compacted'
-          : b.status === 'folded'
-            ? 'folded'
-            : 'unfolded'
-        const tokens = typeof b.currentTokens === 'number' && b.currentTokens > 0
-          ? b.currentTokens
-          : typeof b.placeholderTokens === 'number' && b.placeholderTokens > 0
-            ? b.placeholderTokens
-            : Math.max(1, end - start + 1) * 300
-        raw.push({ kind, from: Math.max(start, cursor), to: end, tokens, block: b, inherited: b.inherited === true, key: b.id })
-        cursor = Math.max(cursor, end + 1)
+      for (const item of items) {
+        const start = Math.max(cursor, item.from)
+        const end = Math.min(currentStep, item.to)
+        if (end < start) continue
+        if (start > cursor) pushSpan('open', cursor, start - 1, 0)
+        if (item.span) {
+          pushSpan(item.span.kind, start, end, item.span.tokens ?? 0)
+        } else {
+          const b = item.block
+          const kind = b.status === 'unfolded' ? 'unfolded' : b.auto === 'global' ? 'compacted' : 'folded'
+          raw.push({ kind, from: start, to: end, tokens: b.currentTokens ?? b.placeholderTokens ?? 0, block: b, inherited: b.inherited === true, key: b.id })
+        }
+        cursor = end + 1
       }
-      if (cursor <= currentStep) pushLive(cursor, currentStep, true)
+      if (cursor <= currentStep) pushSpan('open', cursor, currentStep, 0)
       if (!forkThroughStep || forkThroughStep >= currentStep) return raw
       const withDivider = []
       let inserted = false
@@ -1294,6 +1302,7 @@ window.__ModuleLoader__.load({
       const [busyKey, setBusyKey] = useState(null)
 
       const blocks = data?.blocks ?? []
+      const spans = data?.spans ?? []
       const currentStep = data?.currentStep ?? 0
       const totals = data?.totals ?? { blocks: 0, folded: 0, unfolded: 0, absorbed: 0, savedTokens: 0, recalls: 0 }
       const overhead = data?.overhead ?? { tidyCalls: 0, compactCalls: 0, inputCached: 0, inputUncached: 0, output: 0, estimatedCalls: 0 }
@@ -1326,8 +1335,8 @@ window.__ModuleLoader__.load({
 
       const forkThroughStep = inheritance?.mode === 'fork' ? inheritance.throughStep : undefined
       const segments = useMemo(
-        () => buildTimelineSegments(activeBlocks, currentStep, forkThroughStep, totals.tailTokens),
-        [activeBlocks, currentStep, forkThroughStep, totals.tailTokens],
+        () => buildTimelineSegments(activeBlocks, currentStep, forkThroughStep, spans),
+        [activeBlocks, currentStep, forkThroughStep, spans],
       )
 
       const auxCalls = (overhead.tidyCalls ?? 0) + (overhead.compactCalls ?? 0)
@@ -1339,8 +1348,6 @@ window.__ModuleLoader__.load({
         () => blocks.filter(b => b.auto !== 'recall' && (b.status === 'folded' || (b.status === 'absorbed' && typeof b.savedTokens === 'number'))).length,
         [blocks],
       )
-
-      const highestActiveTo = activeBlocks.reduce((m, b) => Math.max(m, b.to), 0)
 
       const visibleBlocks = useMemo(() => {
         const needle = search.trim().toLowerCase()
@@ -1452,8 +1459,9 @@ window.__ModuleLoader__.load({
       const ctxWin = pressure?.contextWindow
       const compactRatio = strategy?.compactRatio ?? 0.7
       const compactHeadroom = strategy?.compactHeadroomTokens ?? 32_768
+      const compactCap = strategy?.compactCapTokens > 0 ? strategy.compactCapTokens : Infinity
       const compactTrigger = ctxWin && compactRatio > 0
-        ? Math.max(1000, Math.min(Math.floor(ctxWin * compactRatio), Math.max(1000, ctxWin - Math.min(compactHeadroom, Math.floor(ctxWin * 0.25)))))
+        ? Math.max(1000, Math.min(compactCap, Math.floor(ctxWin * compactRatio), Math.max(1000, ctxWin - Math.min(compactHeadroom, Math.floor(ctxWin * 0.25)))))
         : null
       const ctxPct = ctxWin && ctxUsed !== undefined && ctxWin > 0 ? Math.min(100, Math.round((ctxUsed / ctxWin) * 100)) : null
       const triggerPct = ctxWin && compactTrigger ? Math.min(98, Math.round((compactTrigger / ctxWin) * 100)) : null
@@ -1596,16 +1604,15 @@ window.__ModuleLoader__.load({
                   const weight = mapMode === 'tokens'
                     ? Math.max(100, seg.tokens || 100)
                     : Math.max(1, seg.to - seg.from + 1)
-                  if (seg.kind === 'live') {
-                    const label = seg.from === seg.to
-                      ? tr('map.liveSingle', { from: seg.from })
-                      : tr('map.liveSpan', { from: seg.from, to: seg.to })
+                  if (seg.kind === 'open' || seg.kind === 'checkpoint') {
+                    const label = `${stepSpan(seg)} · ${t(`map.${seg.kind}Tip`)} · ~${fmtTokens(seg.tokens)}`
                     return h('div', {
                       key: seg.key,
-                      className: 'dac-seg dac-seg-live',
+                      role: 'listitem',
+                      className: `dac-seg dac-seg-${seg.kind === 'open' ? 'open' : 'compacted'} dac-seg-static`,
                       style: { flex: `${weight} 1 0%` },
                       title: seg.inherited ? `${label} · ${t('inherit.badge')}` : label,
-                    }, t('map.live'))
+                    }, t(`map.${seg.kind}`))
                   }
                   const b = seg.block
                   const metricTip = b.savedTokens
@@ -1632,7 +1639,7 @@ window.__ModuleLoader__.load({
                 h('span', { className: 'dac-legend-item' },
                   h('span', { className: 'dac-swatch dac-seg-unfolded' }), t('map.legendUnfolded')),
                 h('span', { className: 'dac-legend-item' },
-                  h('span', { className: 'dac-swatch dac-seg-live' }), t('map.legendLive')),
+                  h('span', { className: 'dac-swatch dac-seg-open' }), t('map.legendOpen')),
               ),
             ),
           ),
@@ -1740,6 +1747,7 @@ window.__ModuleLoader__.load({
                   h('li', null, strategy.compactRatio > 0
                     ? tr('strategy.compaction.on', {
                         pct: Math.round(strategy.compactRatio * 100),
+                        cap: strategy.compactCapTokens > 0 ? fmtTokens(strategy.compactCapTokens) : t('strategy.off'),
                         headroom: fmtTokens(strategy.compactHeadroomTokens ?? 32_768),
                         target: Math.round((strategy.compactTargetRatio ?? 0.55) * 100),
                         keep: Math.round(strategy.compactKeepRatio * 100),
@@ -2039,20 +2047,17 @@ window.__ModuleLoader__.load({
                   }),
                 ),
 
-          // Live unorganized tail block
-          currentStep > highestActiveTo && (filter === 'active' || filter === 'all' || filter === 'unfolded') && !search.trim() && h('div', { className: 'dac-live-tail' },
-            h('div', null,
-              h('strong', { style: { color: 'var(--dsw-alias-label-primary, inherit)' } }, t('liveTail.title')),
-              ' · ',
-              highestActiveTo + 1 === currentStep
-                ? tr('span.single', { from: currentStep })
-                : tr('span.range', { from: highestActiveTo + 1, to: currentStep }),
-              typeof totals.tailTokens === 'number' && totals.tailTokens > 0
-                ? ` · ${tr('liveTail.tokens', { tokens: fmtTokens(totals.tailTokens) })}`
-                : '',
-            ),
-            h('span', null, t('liveTail.desc')),
-          ),
+          // Stretches outside any block: open steps, and summaries of a compaction without blocks
+          (filter === 'active' || filter === 'all' || filter === 'unfolded') && !search.trim() && spans
+            .filter(s => s.kind === 'open' || filter !== 'unfolded')
+            .map(s => h('div', { key: `${s.kind}-${s.from}`, className: 'dac-live-tail' },
+              h('div', null,
+                h('strong', { style: { color: 'var(--dsw-alias-label-primary, inherit)' } }, t(`span.${s.kind}Title`)),
+                ` · ${stepSpan(s)}`,
+                s.tokens > 0 ? ` · ~${fmtTokens(s.tokens)}` : '',
+              ),
+              h('span', null, t(`span.${s.kind}Desc`)),
+            )),
         ),
       )
     }

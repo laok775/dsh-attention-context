@@ -2,153 +2,167 @@
 
 [![](https://img.shields.io/badge/powered_by-dsh-4D6BFE?style=flat-square&logo=deepseek&logoColor=white)](https://github.com/deepseek-ai/deepseek-harness)
 
-English | [中文](README.zh.md) · [Architecture Guide](docs/architecture.md)
+中文 | [English](README.en.md) · [研发架构与调试指南](docs/architecture.zh.md)
 
-A [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) (DSH) plugin that **lets the model itself decide how its context is partitioned — what stays verbatim and what gets folded into a summary** — so the context stays clean and relevant throughout long tasks.
+一个 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)（DSH）插件：**由模型自己决定上下文怎么分块、哪些保留原文、哪些折叠成摘要**，让长任务里的上下文始终保持“干净且有用”。
 
-## Why
+## 为什么需要它
 
-During long tasks, an agent's context keeps piling up: large files that were read once and never needed again, errors that have already been fixed, exploratory command output. None of it goes away on its own, and all of it keeps competing for the model's attention.
+Agent 跑长任务时，上下文会不断堆积：读过就不再需要的大文件、失败后已经修好的报错、反复试探的命令输出……这些内容并不会自己消失，却一直占着模型的注意力。
 
-The usual remedy is "compact when full": once the window is nearly exhausted, everything before a cutoff is squashed into one summary. That approach has three problems:
+常见的做法是“满了就整段压缩”——等到窗口快满时，把前面所有内容一次性压成一份摘要。问题在于：
 
-- **It comes too late** — the model has already been working through a lot of noise before it triggers.
-- **It treats everything alike** — critical specs and throwaway logs are compressed together and hard to recover.
-- **It is one-way** — once compacted, the originals are gone and lost details stay lost.
+- **压缩来得太晚**：在触发之前，模型已经在大量无关内容里工作了很久；
+- **压缩不分轻重**：关键的规格说明和无用的日志被一起压掉，事后很难找回；
+- **压缩是一锤子买卖**：压完之后原文不再可查，细节丢了就是丢了。
 
-dsh-attention-context takes a different route: **instead of compressing mechanically at a fixed threshold, it hands the judgement of "what still deserves attention" back to the model.**
+dsh-attention-context 换了一个思路：**不再按固定阈值机械地压缩，而是把“什么值得关注”这个判断交还给模型本身。**
 
-## Design
+## 设计思路
 
-### 1. The model decides how to partition
+### 1. 让模型自己决定分块
 
-At natural points (a phase of work finishes, the context grows by a certain amount, or a turn ends) the plugin issues a background *tidy* call. That call **reuses the exact same prefix as the live conversation** and only appends a short instruction at the end, so nearly all of its input **hits the provider's prompt cache** and the extra cost is small.
+在合适的时机（例如一段工作完成、上下文增长到一定量、一轮对话结束），插件会在后台发起一次“整理”调用。这次调用**复用当前会话完全相同的前缀**，只在末尾追加一段整理指令，因此绝大部分输入都能**命中推理服务的提示词缓存**，额外成本很低。
 
-The model reviews the steps that are not folded yet (the *open steps*) and picks only the stretches that are finished to fold into blocks. Work in progress, a spec being followed, or code under comparison can simply be left alone: those steps stay verbatim and open, and the next tidy considers them again. A tidy does not have to cover the newest steps and never freezes what it leaves unfolded. If, while the tidy runs, the agent edits the same file again or hits the same failure again, that fold is dropped and the stretch stays verbatim.
+模型会阅读还没有被折叠的步骤（“开放步骤”），只挑出已经可以收尾的段落折叠成块；仍在进行中的工作、正在参照的规格、需要逐字比对的代码不用管，它们保持原文、继续开放，下一次整理会再考虑。整理不要求覆盖到最新的步骤，也不会把没折叠的部分冻结住。如果整理期间模型又修改了同一个文件，或再次遇到同样的失败，这次折叠就作废，那段继续保持原文。
 
-A folded placeholder holds the conclusion (Summary), facts that must stay exact (Keep — paths, versions, key numbers), unfinished items (Open), plus tool activity and file changes counted by the plugin itself. The model may also point at up to 4 excerpts to keep word for word — by step, call, and line range or start/end anchors — and the plugin copies them from the originals, so the model does not have to write them out. Anything the user said inside the block is **quoted word for word** and never rewritten by a model.
+折叠后的占位包含：结论摘要（Summary）、必须精确保留的事实（Keep，如文件路径、版本号、关键数值）、未完成事项（Open），以及由插件自动统计的工具调用与文件变更。折叠时模型还可以按“步骤 / 调用 / 行号或起止锚点”指出最多 4 段需要逐字保留的原文，由插件从原始记录里截取附在摘要后面，模型不必照抄，节省输出。用户在这段过程中说过的话会被**逐字引用**，不交给模型改写。
 
-### 2. Originals are always recoverable
+### 2. 原文永远可以找回
 
-Folding only changes what the model *sees*, not what *happened*. Every original record stays in DSH's append-only session log. The model can call `context_recall` at any time to read a block back — by keyword, by step range, or page by page. For blocks produced by multi-level compaction it can browse the child-block directory first and drill down, or penetrate straight to the leaf originals.
+折叠只改变“模型看到什么”，不改变“发生过什么”。所有原始记录都保留在 DSH 只追加的会话日志里。模型随时可以调用 `context_recall` 取回任意块的原文，支持按关键词检索、按步骤范围读取、分页读取；对于多层压缩的块，可以先看子块目录再逐层下钻，也可以一次性穿透到最底层原文。
 
-### 3. Existing caches are preserved
+### 3. 不破坏已有缓存
 
-Routine tidying **only touches steps added since the last pass**; blocks that already exist are not rewritten. The conversation prefix stays stable, so subsequent requests keep hitting the cache.
+日常整理**只处理上次整理之后新增的步骤**，已经形成的块不会被反复改动。这样会话前缀保持稳定，后续请求依然能命中缓存。
 
-### 4. Global compaction as a safety net
+### 4. 兜底的全局压缩
 
-If the context still approaches the window limit, the plugin takes over DSH's compaction engine (`ctx.compaction`). Unlike conventional compaction, it can split history into **multiple** compacted blocks and lets the model **keep critical blocks verbatim**. It also guards against failure modes: a safe threshold derived from the physical window, automatic compact-and-retry when the API reports the context is too long, pre-compaction before switching to a smaller-window model, and deterministic fallbacks when the compaction model fails — so a session never gets stuck on context size. The built-in `/compact` command is handled by this plugin as well.
+当上下文仍然接近窗口上限时，插件接管 DSH 的压缩引擎（`ctx.compaction`）进行全局压缩。与传统做法不同，它允许把历史拆成**多个**压缩块，并让模型**保留关键块的原文**。此外还配备了多重保护：按物理窗口计算安全阈值、API 报告上下文超限时自动压缩重试、切换到小窗口模型前预先压缩、模型压缩失败时降级到确定性兜底等，确保会话不会因为上下文问题卡死。原生 `/compact` 命令同样由本插件处理。
 
-The automatic threshold is the smaller of the window fraction and `compactCapTokens` (400K by default), so a very large window does not let the context grow without bound. The model can call `context_compact` to ask for an early re-organization, and with `rotRetidy` on, the plugin does one itself when recent steps show signs of losing track (the same failure again and again, or the same file looked at repeatedly without a change). This is off by default; see the evaluation below.
+自动压缩阈值取“窗口比例”和 `compactCapTokens`（默认 400K）中较小者，窗口再大也不会让上下文涨到太长。模型也可以调用 `context_compact` 请求提前重整；开启 `rotRetidy` 后，若最近的步骤出现“同一失败反复出现”或“同一文件反复查看却没改”等迹象，插件也会提前做一次重整（默认关闭，见下方评测）。
 
-## Effect
+## 效果
 
-**Primary benefit: context quality.** What remains in context is what still matters for the task at hand; finished work leaves behind only its conclusions. The model no longer has to dig through ever-growing history, so it stays focused and is less likely to forget constraints, repeat mistakes, or drift from the goal late in a long task.
+**主要收益：上下文质量。** 上下文里留下的都是对当前任务仍然有用的内容，已经完成、不再需要细节的部分只留下结论。模型不必在越来越长的历史里大海捞针，注意力更集中，长任务后期也更不容易遗忘约束、重复犯错或偏离目标。
 
-**Secondary benefit: it can save tokens — but not always.** Each tidy pass is an extra model call. Most of its input is cached, but its output and any uncached input are real cost. The savings from folding accumulate on every later request, so:
+**次要收益：可能节省 token，但不保证。** 每次整理本身需要一次额外的模型调用；虽然输入大多命中缓存，但输出和未命中的部分仍是真实开销。折叠带来的节省会在之后的每一次请求中累积，因此：
 
-- **Short tasks:** tidying may cost more than it saves; total usage stays flat or rises slightly.
-- **Long tasks:** every step sends far less folded-away content, savings compound with the number of steps, and total usage usually drops noticeably.
+- **短任务**：整理的开销会超过节省，总消耗通常更高；
+- **长任务**：每一步都少发送大量已折叠的内容，节省会随步数持续放大，通常能明显降低总消耗。
 
-In the v2 evaluation (maintaining an order/inventory service through 30 tickets with 99 hidden tests, DeepSeek V4.1 Flash, 2 runs per arm), the no-plugin baseline peaked at 420–560K context. v0.9.0 scored the same as the baseline (97/99) and cost about 22% less at DeepSeek prices and about 40% less at Sonnet prices (v0.8.0: 13% and 30%). On short and medium tasks that stay under about 400K, the plugin costs the same or slightly more. With only 2 runs per arm, the percentages show direction only. Details (Chinese): [docs/eval-v2-results.zh.md](docs/eval-v2-results.zh.md).
+在 v2 评测（持续维护一个订单库存服务，30 张工单、99 个隐藏测试，DeepSeek V4.1 Flash，每组 2 次）里，不装插件的对照组峰值上下文到 420–560K。v0.9.0 得分与对照组相同（97/99），按 DeepSeek 单价成本低约 22%，按 Sonnet 单价低约 40%。但上下文不到约 400K 的较短任务（15 和 25 张工单）里，按 DeepSeek 单价插件贵约 40%。每组只跑了 2 次，同组两次能差 50%，百分比只代表方向；这套评测里各组质量没有差别。详见 [docs/eval-v2-results.zh.md](docs/eval-v2-results.zh.md)。
 
-To keep this accounting transparent, the Web UI shows both "context saved by folding" and "extra tokens spent on tidying/compaction", with cached and truly billed portions shown separately.
+为了让这笔账透明可查，Web 界面会分别展示“折叠净节省的上下文”和“为整理/压缩额外花费的 token”（并区分命中缓存的部分与真实消耗的部分）。
 
-## Installation
+## 安装
 
-**From GitHub** (the repository ships prebuilt `lib/`, so no build-script permission is needed):
+支持 DSH 0.3 和 0.4（已在 0.4.0-rc.1 上测试）。
+
+**从 GitHub 安装**（仓库已包含预构建的 `lib/`，无需额外授权构建脚本）：
 
 ```sh
 dsh plugin --profile <profile> add github:oopstls/dsh-attention-context
 ```
 
-Or open **Plugins → Add plugin** in the Web UI and enter `github:oopstls/dsh-attention-context`.
+也可以在 Web UI 中打开 **插件 → 添加插件**，输入 `github:oopstls/dsh-attention-context`。
 
-**Load directly from a DSH source checkout** (without installing):
+**从 DSH 源码检出直接加载**（不安装）：
 
 ```sh
 pnpm dsh web --patch /abs/path/to/dsh-attention-context/cordis.patch.yml
 ```
 
 > [!NOTE]
-> This plugin owns `ctx.compaction`; its install patch disables DSH's bundled `compaction-basic` automatically.
+> 本插件会接管 `ctx.compaction`，安装 patch 会自动禁用 DSH 自带的 `compaction-basic`。
 
-## Usage
+## 使用
 
-Nothing is required after installation — the plugin works in the background. To observe or intervene:
+安装后无需任何操作，插件会在后台自动工作。如果想观察或干预：
 
-### Web UI
+### Web 界面
 
-Open the **Attention Context** tab of a session to see:
+在会话中打开 **注意力上下文** 标签页，可以看到：
 
-- current context usage and how far it is from the global compaction line;
-- how the whole session is partitioned (by token share or by step order);
-- tokens saved by folding, extra tokens spent, and cache hit rates;
-- each block's summary, kept facts, and tool activity, with buttons to view or search originals and fold manually;
-- quick **Run tidy** and **Compact** actions in the header.
+- 当前上下文占用，以及距离全局压缩触发线还有多远；
+- 整个会话的分块分布（可按 token 占比或步骤顺序查看）；
+- 折叠节省的 token、额外花费的 token、缓存命中情况；
+- 每个块的摘要、保留事实、工具活动，并可直接查看原文、检索原文、手动折叠；
+- 顶部的「立即整理」「全局压缩」快捷按钮。
 
-The page follows the width of DSH's conversation column as you resize it.
+页面宽度会跟随 DSH 对话区的宽度调整自动变化。
 
-### `/attention` command
+### `/attention` 命令
 
-Runs in chat with zero model tokens:
+在聊天框中使用，不消耗任何模型 token：
 
-| Command | Purpose |
+| 命令 | 作用 |
 |---|---|
-| `/attention` | Session overview: blocks, savings, and spend |
-| `/attention strategy` | Active tidy and compaction strategy |
-| `/attention B2` | Details of one block |
-| `/attention recall B2 [--deep] [query]` | View or search a block's originals |
-| `/attention fold B2` | Fold a verbatim block now |
-| `/attention fold 12-18` | Fold a stretch of open steps now |
-| `/attention tidy` | Tidy newly added steps now |
-| `/compact` | Run global compaction now |
+| `/attention` | 会话总览：块列表、节省与开销统计 |
+| `/attention strategy` | 查看当前生效的整理与压缩策略 |
+| `/attention B2` | 查看某个块的详情 |
+| `/attention recall B2 [--deep] [关键词]` | 查看或检索某个块的原文 |
+| `/attention fold B2` | 立即折叠一个保留原文的块 |
+| `/attention fold 12-18` | 立即折叠一段开放步骤 |
+| `/attention tidy` | 立即对开放步骤发起一次整理 |
+| `/attention metrics` | 查看本地用量统计写在哪里，或是否已关闭 |
+| `/compact` | 立即执行全局压缩 |
 
-### Tools available to the model
+### 模型可用的工具
 
-| Tool | Purpose |
+| 工具 | 作用 |
 |---|---|
-| `context_tidy` | Trigger tidying after finishing a phase of work (no step range required) |
-| `context_recall` | Read back the originals of a folded or compacted block |
-| `context_blocks` | List all blocks and the open steps |
-| `context_compact` | Ask for an early re-organization of history (no-op below `rotMinTokens`) |
+| `context_tidy` | 模型完成一个阶段的工作后，可主动触发整理（无需指定步骤范围） |
+| `context_recall` | 取回已折叠或已压缩块的原文 |
+| `context_blocks` | 列出当前所有块和开放步骤 |
+| `context_compact` | 请求提前重整历史（上下文低于 `rotMinTokens` 时不执行） |
 
-## Configuration
+## 配置
 
-Every field has a default and rarely needs changing. Override them in your profile's `cordis.patch.yml` under `id: attention-context`.
+所有配置项均有默认值，通常无需修改。可在 profile 的 `cordis.patch.yml` 中按 `id: attention-context` 覆盖。
 
-| Field | Default | Description |
+| 字段 | 默认值 | 说明 |
 |---|---|---|
-| `backgroundTidy` | `true` | Enable background tidying |
-| `tidyEveryTokens` | `50000` | Tidy when context grows by this much within a turn (`0` disables) |
-| `idleTidyTokens` | `4000` | Tidy at turn end when this much was added (`0` disables) |
-| `tidyMaxTokens` | `16000` | Output cap of one tidy call (reasoning included) |
-| `compactRatio` | `0.7` | Trigger global compaction at this fraction of the window (`0` disables automatic trigger) |
-| `compactTargetRatio` | `0.55` | Target size after compaction, as a fraction of the trigger threshold |
-| `compactKeepRatio` | `0.1` | Fraction of the newest content kept verbatim during compaction |
-| `compactHeadroomTokens` | `32768` | Safety headroom reserved when computing the compaction threshold |
-| `compactMaxTokens` | `32000` | Output cap of one compaction call (reasoning included) |
-| `compactCapTokens` | `400000` | Absolute cap on the automatic compaction threshold (tokens) |
-| `rotRetidy` | `false` | Re-organize history early when signs of context rot appear |
-| `rotMinTokens` | `120000` | Minimum context size for an early re-organization (including `context_compact`) |
-| `maxOverflowRetries` | `2` | Max automatic retries when the provider reports the context is too long |
-| `recallMaxTokens` | `20000` | Token budget of one recall page |
-| `recallCollapseSteps` | `10` | Collapse bookkeeping-only steps to one line after N steps (`0` disables) |
-| `stepFooter` | `true` | Tag tool results with step numbers so tidy calls can locate boundaries precisely |
-| `preserveSourceKinds` | `['user', 'user-question-reply', 'compact-checkpoint']` | Message sources always kept word for word, never rewritten by a model |
-| `envProbes` | `['git']` | Environment probes run before each step to record environment changes in summaries |
-| `debug` | `false` | Emit debug traces (or set `DSH_ATTENTION_CONTEXT_DEBUG=1`) |
+| `backgroundTidy` | `true` | 是否启用后台整理 |
+| `tidyEveryTokens` | `50000` | 一轮内上下文增长超过该值时触发整理（`0` 关闭） |
+| `idleTidyTokens` | `4000` | 一轮结束时新增内容超过该值则触发整理（`0` 关闭） |
+| `tidyMaxTokens` | `16000` | 单次整理调用的输出上限（含推理） |
+| `compactRatio` | `0.7` | 上下文达到窗口的该比例时触发全局压缩（`0` 关闭自动触发） |
+| `compactTargetRatio` | `0.55` | 全局压缩后的目标体积（占触发阈值的比例） |
+| `compactKeepRatio` | `0.1` | 全局压缩时原样保留的最近内容比例 |
+| `compactHeadroomTokens` | `32768` | 计算压缩阈值时预留的安全余量 |
+| `compactMaxTokens` | `32000` | 单次压缩调用的输出上限（含推理） |
+| `compactCapTokens` | `400000` | 自动压缩阈值的绝对上限（token） |
+| `rotRetidy` | `false` | 检测到腐烂迹象时提前重整历史 |
+| `rotMinTokens` | `120000` | 提前重整（含 `context_compact`）的最低上下文大小 |
+| `maxOverflowRetries` | `2` | 上下文超限报错时的最大自动重试次数 |
+| `recallMaxTokens` | `20000` | 单次取回原文的 token 预算 |
+| `recallCollapseSteps` | `10` | 仅用于查阅/整理的簿记步骤在 N 步后收起为一行（`0` 关闭） |
+| `stepFooter` | `true` | 在工具结果末尾标注步骤号，帮助整理调用准确定位边界 |
+| `preserveSourceKinds` | `['user', 'user-question-reply', 'compact-checkpoint']` | 始终逐字保留、不交给模型改写的消息来源 |
+| `envProbes` | `['git']` | 每步前运行的环境探针，用于在摘要中记录环境变化 |
+| `metrics` | `true` | 在本机记录用量统计（见下） |
+| `debug` | `false` | 输出调试日志（也可设置环境变量 `DSH_ATTENTION_CONTEXT_DEBUG=1`） |
 
-## Development
+### 本地用量统计
+
+插件会把用量数字追加到本机的 `$DSH_HOME/attention-context/metrics.jsonl`（默认 `~/.dsh/attention-context/`），用来分析真实使用中的效果。**只写本地，不会上传。**
+
+- **记录的内容**：每次请求的 token 数和模型名；每步的工具调用数、失败数、重读已折叠文件的次数；整理提出、落地、作废的折叠数；压缩前后的大小；取回次数；插件版本和数值配置。
+- **不记录的内容**：对话、摘要、块标题、命令、文件路径和报错文本。会话 ID 只保留哈希。
+- 文件满 10MB 后轮换，只保留上一份。设 `metrics: false` 可关闭。
+
+愿意帮助改进的话，可以检查一遍文件内容后附在 issue 里。在源码仓库里运行 `npm run metrics -- <文件或目录>` 可以汇总。
+
+## 开发
 
 ```sh
-npm run check                                  # typecheck + build + all tests
-npm run inspect -- /path/to/session.jsonl      # replay any session log offline and inspect its blocks
+npm run check                                  # 类型检查 + 构建 + 全部测试
+npm run inspect -- /path/to/session.jsonl      # 离线回放并查看任意会话日志的分块情况
 ```
 
-See the [Architecture Guide](docs/architecture.md) for the module map, state machine, and internal invariants.
+模块结构、状态机与内部不变量见 [研发架构与调试指南](docs/architecture.zh.md)。
 
-## License
+## 许可证
 
 MIT

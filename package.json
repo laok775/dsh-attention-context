@@ -1,7 +1,7 @@
 {
   "name": "dsh-attention-context",
-  "description": "Attention-driven context management and compaction engine for deepseek-harness: seamlessly partitions history into unfolded and folded blocks via background model tidying, owns ctx.compaction with multi-block global compaction and overflow recovery, supports multi-level recall with model-controlled deep penetration, and exposes /attention plus Web UI controls.",
-  "version": "0.9.0",
+  "description": "Attention-driven context management and compaction engine for deepseek-harness: a background model pass folds finished work into recallable summary blocks and leaves the rest verbatim; owns ctx.compaction with multi-block global compaction and overflow recovery; adds /attention and a Web UI view.",
+  "version": "0.9.1",
   "icon": "./icon.svg",
   "keywords": [
     "dsh-plugin",
@@ -20,7 +20,7 @@
     "url": "https://github.com/oopstls/dsh-attention-context/issues"
   },
   "engines": {
-    "dsh": ">=0.3.0-rc.1 <0.4.0"
+    "dsh": ">=0.3.0-rc.1 <0.5.0-0"
   },
   "type": "module",
   "main": "lib/index.js",
@@ -38,7 +38,8 @@
     "test": "node --no-warnings --import ./eval/loader/register.mjs --test tests/*.spec.ts",
     "typecheck": "node scripts/typecheck.mjs",
     "check": "npm run typecheck && npm run build && npm test",
-    "inspect": "node --no-warnings --import ./eval/loader/register.mjs scripts/inspect-session.mjs"
+    "inspect": "node --no-warnings --import ./eval/loader/register.mjs scripts/inspect-session.mjs",
+    "metrics": "node scripts/metrics-summary.mjs"
   },
   "license": "MIT",
   "files": [
@@ -50,7 +51,7 @@
     "cordis.patch.yml",
     "cordis.source.patch.yml",
     "README.md",
-    "README.zh.md",
+    "README.en.md",
     "docs/architecture.md",
     "docs/architecture.zh.md"
   ],

@@ -39,4 +39,5 @@
         recallCollapseSteps: 10
         preserveSourceKinds: [user, user-question-reply, compact-checkpoint]
         envProbes: [git]
+        metrics: true
         debug: false
